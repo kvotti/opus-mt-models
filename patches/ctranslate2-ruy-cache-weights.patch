@@ -1,0 +1,13 @@
+diff --git a/src/cpu/primitives.cc b/src/cpu/primitives.cc
+index 3f910c6..f01c117 100644
+--- a/src/cpu/primitives.cc
++++ b/src/cpu/primitives.cc
+@@ -1028,6 +1028,8 @@ namespace ctranslate2 {
+       ruy::Matrix<std::int8_t> rhs;
+       ruy::MakeSimpleLayout(k, n, order_b, rhs.mutable_layout());
+       rhs.set_data(b);
++      // b always holds constant model weights here, so pack them only once.
++      rhs.set_cache_policy(ruy::CachePolicy::kAlwaysCache);
+ 
+       ruy::Matrix<std::int32_t> dst;
+       ruy::MakeSimpleLayout(m, n, ruy::Order::kRowMajor, dst.mutable_layout());

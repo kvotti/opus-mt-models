@@ -1,0 +1,18 @@
+diff --git a/src/thread_pool.cc b/src/thread_pool.cc
+index d0aad77..ab3e4c2 100644
+--- a/src/thread_pool.cc
++++ b/src/thread_pool.cc
+@@ -86,7 +86,13 @@ namespace ctranslate2 {
+     cpu_set_t cpuset;
+     CPU_ZERO(&cpuset);
+     CPU_SET(index, &cpuset);
++#  ifdef __ANDROID__
++    // Bionic has no pthread_setaffinity_np.
++    const int status = sched_setaffinity(pthread_gettid_np(thread.native_handle()),
++                                         sizeof (cpu_set_t), &cpuset);
++#  else
+     const int status = pthread_setaffinity_np(thread.native_handle(), sizeof (cpu_set_t), &cpuset);
++#  endif
+     if (status != 0) {
+       throw std::runtime_error("Error calling pthread_setaffinity_np: "
+                                + std::to_string(status));

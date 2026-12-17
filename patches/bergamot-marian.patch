@@ -1,0 +1,357 @@
+diff --git a/src/3rd_party/pathie-cpp/src/path.cpp b/src/3rd_party/pathie-cpp/src/path.cpp
+index e13d5ce..a5cf7ad 100644
+--- a/src/3rd_party/pathie-cpp/src/path.cpp
++++ b/src/3rd_party/pathie-cpp/src/path.cpp
+@@ -3172,7 +3172,9 @@ Path Path::global_programs_dir()
+ ///
+ std::vector<Path> Path::glob(const std::string& pattern, int flags /* = 0 */)
+ {
+-#if defined(_PATHIE_UNIX)
++#if defined(__ANDROID__) && __ANDROID_API__ < 28
++  throw(std::runtime_error("glob() requires Android API 28"));
++#elif defined(_PATHIE_UNIX)
+   std::string nstr = utf8_to_filename(pattern);
+   glob_t globinfo;
+   int result = ::glob(nstr.c_str(), flags, NULL, &globinfo);
+diff --git a/src/3rd_party/pathie-cpp/src/pathie.cpp b/src/3rd_party/pathie-cpp/src/pathie.cpp
+index d8e567e..5963c67 100644
+--- a/src/3rd_party/pathie-cpp/src/pathie.cpp
++++ b/src/3rd_party/pathie-cpp/src/pathie.cpp
+@@ -111,6 +111,10 @@ std::wstring Pathie::utf8_to_utf16(std::string str)
+  */
+ std::string Pathie::convert_encodings(const char* from_encoding, const char* to_encoding, const std::string& string)
+ {
++#if defined(__ANDROID__) && __ANDROID_API__ < 28
++  // No iconv() before API 28, and paths are always UTF-8.
++  return string;
++#else
+   size_t input_length = string.length();
+ 
+   // We need a C string working copy that isn’t const
+@@ -173,6 +177,7 @@ std::string Pathie::convert_encodings(const char* from_encoding, const char* to_
+   free(outbuf);
+ 
+   return result;
++#endif
+ }
+ 
+ /**
+@@ -182,7 +187,7 @@ std::string Pathie::utf8_to_filename(const std::string& utf8)
+ {
+   bool fs_encoding_is_utf8 = false;
+   char* fsencoding = NULL;
+-#if defined(__APPLE__) || defined(PATHIE_ASSUME_UTF8_ON_UNIX)
++#if defined(__APPLE__) || defined(__ANDROID__) || defined(PATHIE_ASSUME_UTF8_ON_UNIX)
+   fs_encoding_is_utf8 = true;
+ #else
+   fsencoding = nl_langinfo(CODESET);
+@@ -206,7 +211,7 @@ std::string Pathie::filename_to_utf8(const std::string& native_filename)
+ {
+   bool fs_encoding_is_utf8 = false;
+   char* fsencoding = NULL;
+-#if defined(__APPLE__) || defined(PATHIE_ASSUME_UTF8_ON_UNIX)
++#if defined(__APPLE__) || defined(__ANDROID__) || defined(PATHIE_ASSUME_UTF8_ON_UNIX)
+   fs_encoding_is_utf8 = true;
+ #else
+   fsencoding = nl_langinfo(CODESET);
+diff --git a/src/graph/node_initializers.cpp b/src/graph/node_initializers.cpp
+index 3d10b2d..0f69cf2 100755
+--- a/src/graph/node_initializers.cpp
++++ b/src/graph/node_initializers.cpp
+@@ -183,7 +183,7 @@ Ptr<NodeInitializer> fromWord2vec(const std::string& file,
+   });
+ }
+ 
+-Ptr<NodeInitializer> fromItem(const io::Item& item) {
++Ptr<NodeInitializer> fromItem(io::Item item) {
+   if(item.mapped) {
+     return fromLambda([item](Tensor tensor) {
+       // @TODO: implement other types, for now croak loudly.
+@@ -201,9 +201,10 @@ Ptr<NodeInitializer> fromItem(const io::Item& item) {
+       tensor->reset(mp);
+     });
+   } else {
++    auto data = New<io::Item>(std::move(item));  // std::function would copy the weights otherwise
+     return fromLambda(
+-      [item](Tensor tensor) { tensor->set(item); },
+-      item.type);
++      [data](Tensor tensor) { tensor->set(*data); },
++      data->type);
+   }
+ }
+ 
+diff --git a/src/graph/node_initializers.h b/src/graph/node_initializers.h
+index 9dc01a0..8fd376b 100755
+--- a/src/graph/node_initializers.h
++++ b/src/graph/node_initializers.h
+@@ -151,7 +151,7 @@ Ptr<NodeInitializer> fromVector(std::vector<T>&& v);
+ Ptr<NodeInitializer> fromSparseVector(std::pair<std::vector<size_t>, std::vector<float>>& v);
+ 
+ // @TODO: add documentation
+-Ptr<NodeInitializer> fromItem(const io::Item& item);
++Ptr<NodeInitializer> fromItem(io::Item item);
+ 
+ // @TODO: add documentation
+ Ptr<NodeInitializer> fromTensor(Tensor tensor);
+diff --git a/src/tensors/cpu/backend.h b/src/tensors/cpu/backend.h
+index a571cbc..27a1c26 100644
+--- a/src/tensors/cpu/backend.h
++++ b/src/tensors/cpu/backend.h
+@@ -5,6 +5,9 @@
+ 
+ #include "common/config.h"
+ #include "tensors/backend.h"
++#if defined(ARM)
++#include "tensors/cpu/ruy_context.h"
++#endif
+ 
+ namespace marian {
+ namespace cpu {
+@@ -18,6 +21,9 @@ protected:
+   bool dumpMatrices_{false};
+   bool alpha_{false};
+   bool legacyBatch_{false};
++#if defined(ARM)
++  RuyContext ruyContext_;
++#endif
+ 
+   void setGemmPrecision(Ptr<const Options> options) {
+     std::string gemmPrecision = options->get<std::string>("gemm-precision");
+@@ -127,6 +133,10 @@ public:
+     return legacyBatch_;
+   }
+ 
++#if defined(ARM)
++  RuyContext& ruyContext() { return ruyContext_; }
++#endif
++
+ };
+ }  // namespace cpu
+ }  // namespace marian
+diff --git a/src/tensors/cpu/ruy_context.h b/src/tensors/cpu/ruy_context.h
+new file mode 100644
+index 0000000..fb06869
+--- /dev/null
++++ b/src/tensors/cpu/ruy_context.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <unordered_map>
++
++#include "ruy/ruy.h"
++
++namespace marian {
++namespace cpu {
++
++// Keeps packed weight matrices between multiplications. Belongs to a single backend, so
++// the packed weights live exactly as long as the model.
++//
++// ruy identifies a packed matrix by its address, but the allocator moves the weights when
++// it grows, and another matrix may then appear at the old address. The cache is dropped
++// whenever a matrix has moved or its address has got a new owner.
++class RuyContext {
++public:
++  // For matrices that change between calls, nothing is cached for them.
++  ruy::Context* get() { return &context_; }
++
++  // For constant weights. The owner must outlive the model and be unique for the matrix.
++  ruy::Context* getForWeights(const void* owner, const void* data) {
++    auto address = addresses_.find(owner);
++    auto previous = owners_.find(data);
++    bool known = address != addresses_.end() && address->second == data;
++    bool fresh = address == addresses_.end() && previous == owners_.end();
++    if(!known) {
++      if(!fresh) {
++        context_.ClearPrepackedCache();
++        addresses_.clear();
++        owners_.clear();
++      }
++      addresses_[owner] = data;
++      owners_[data] = owner;
++    }
++    return &context_;
++  }
++
++private:
++  ruy::Context context_;
++  std::unordered_map<const void*, const void*> addresses_;  // owner -> address
++  std::unordered_map<const void*, const void*> owners_;     // address -> owner
++};
++
++}  // namespace cpu
++}  // namespace marian
+diff --git a/src/tensors/cpu/ruy_interface.h b/src/tensors/cpu/ruy_interface.h
+index e9d1c99..63db7e7 100644
+--- a/src/tensors/cpu/ruy_interface.h
++++ b/src/tensors/cpu/ruy_interface.h
+@@ -10,6 +10,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include "integer_common.h"
++#include "tensors/cpu/backend.h"
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wcomment"
+ #include "ruy/platform.h"
+@@ -196,7 +197,9 @@ inline void transpose(const int8_t *input, Index rows, Index cols, int8_t *outpu
+                          Index width,
+                          Index cols_B,
+                          float unquant_multiplier,
+-                         float * bias=nullptr) {
++                         float * bias,
++                         ruy::Context* context,
++                         bool constantB) {
+       // It is expected that somehow we have managed to call all prepare by the time
+       // we are here, with inputs (prepared) in int8_t. All that's left to do is use
+       // ruy for multiply and then start with the reverse ops to get to fp32.
+@@ -205,7 +208,6 @@ inline void transpose(const int8_t *input, Index rows, Index cols, int8_t *outpu
+       // The following is adapted from
+       // https://github.com/google/ruy/blob/878283640de7946a43053e8ebf4f15114fbc9156/example/example.cc#L129-L152
+ 
+-      ruy::Context context;
+       ruy::Matrix<std::int8_t> lhs;
+       ruy::MakeSimpleLayout(rows_A, width, ruy::Order::kRowMajor, lhs.mutable_layout());
+       lhs.set_data(input_A_prepared);
+@@ -213,6 +215,8 @@ inline void transpose(const int8_t *input, Index rows, Index cols, int8_t *outpu
+       ruy::Matrix<std::int8_t> rhs;
+       ruy::MakeSimpleLayout(width, cols_B, ruy::Order::kColMajor, rhs.mutable_layout());
+       rhs.set_data(input_B_prepared);
++      if (constantB)
++        rhs.set_cache_policy(ruy::CachePolicy::kAlwaysCache);
+ 
+       ruy::Matrix<std::int32_t> dst;
+       ruy::MakeSimpleLayout(rows_A, cols_B, ruy::Order::kRowMajor, dst.mutable_layout());
+@@ -222,7 +226,7 @@ inline void transpose(const int8_t *input, Index rows, Index cols, int8_t *outpu
+ 
+       // When Dst is int32, mul_params is unused.
+       ruy::MulParams<std::int32_t, std::int32_t> mul_params;
+-      ruy::Mul(lhs, rhs, mul_params, &context, &dst);
++      ruy::Mul(lhs, rhs, mul_params, context, &dst);
+ 
+       // Unquantise:
+       float32x4_t multiplier = vdupq_n_f32(unquant_multiplier);
+@@ -471,6 +475,12 @@ public:
+           if (children().size() == 3) {
+             bias = child(2)->val()->data();
+           }
++          // All matrices except the shortlisted ones are constant and memoized together with their nodes.
++          bool constantB = child(1)->type() != "RuySelectColumnsB";
++          auto& ruyContext = std::static_pointer_cast<cpu::Backend>(graph()->getBackend())->ruyContext();
++          ruy::Context* context = constantB
++              ? ruyContext.getForWeights(child(1).get(), child(1)->val()->data())
++              : ruyContext.get();
+           Multiply8Rui(reinterpret_cast<const int8_t *>(child(0)->val()->data()), /*A*/
+                                       reinterpret_cast<const int8_t *>(child(1)->val()->data()), /*B*/
+                                       val_->data(), /*output*/
+@@ -478,7 +488,9 @@ public:
+                                       cols(child(0)->val()),
+                                       cols(child(1)->val()),
+                                       unquant_mult,
+-                                      bias);
++                                      bias,
++                                      context,
++                                      constantB);
+     }};
+   }
+ 
+diff --git a/src/translator/scorers.cpp b/src/translator/scorers.cpp
+index 8423e2f..2d4e48a 100644
+--- a/src/translator/scorers.cpp
++++ b/src/translator/scorers.cpp
+@@ -22,7 +22,7 @@ Ptr<Scorer> scorerByType(const std::string& fname,
+ 
+   LOG(info, "Loading scorer of type {} as feature {}", type, fname);
+ 
+-  return New<ScorerWrapper>(encdec, fname, weight, items);
++  return New<ScorerWrapper>(encdec, fname, weight, std::move(items));
+ }
+ 
+ Ptr<Scorer> scorerByType(const std::string& fname,
+@@ -47,7 +47,7 @@ Ptr<Scorer> scorerByType(const std::string& fname,
+   return New<ScorerWrapper>(encdec, fname, weight, ptr);
+ }
+ 
+-std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, const std::vector<std::vector<io::Item>> models) {
++std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, std::vector<std::vector<io::Item>> models) {
+   std::vector<Ptr<Scorer>> scorers;
+ 
+   std::vector<float> weights(models.size(), 1.f);
+@@ -56,7 +56,7 @@ std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, const std::vector<s
+ 
+   bool isPrevRightLeft = false;  // if the previous model was a right-to-left model
+   size_t i = 0;
+-  for(auto items : models) {
++  for(auto& items : models) {
+     std::string fname = "F" + std::to_string(i);
+ 
+     // load options specific for the scorer
+@@ -85,7 +85,7 @@ std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, const std::vector<s
+       }
+     }
+ 
+-    scorers.push_back(scorerByType(fname, weights[i], items, modelOptions));
++    scorers.push_back(scorerByType(fname, weights[i], std::move(items), modelOptions));
+     i++;
+   }
+ 
+@@ -100,7 +100,7 @@ std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options) {
+     model_items.push_back(std::move(items));
+   }
+ 
+-  return createScorers(options, model_items);
++  return createScorers(options, std::move(model_items));
+ }
+ 
+ std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, const std::vector<const void*>& ptrs) {
+@@ -129,7 +129,7 @@ std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, const std::vector<c
+       }
+     }
+ 
+-    scorers.push_back(scorerByType(fname, weights[i], items, modelOptions));
++    scorers.push_back(scorerByType(fname, weights[i], std::move(items), modelOptions));
+     i++;
+   }
+ 
+diff --git a/src/translator/scorers.h b/src/translator/scorers.h
+index 72ebff5..9d6a074 100755
+--- a/src/translator/scorers.h
++++ b/src/translator/scorers.h
+@@ -80,10 +80,10 @@ public:
+   ScorerWrapper(Ptr<models::IModel> encdec,
+                 const std::string& name,
+                 float weight,
+-                std::vector<io::Item>& items)
++                std::vector<io::Item> items)
+       : Scorer(name, weight),
+         encdec_(std::static_pointer_cast<IEncoderDecoder>(encdec)),
+-        items_(items),
++        items_(std::move(items)),
+         ptr_{0} {}
+ 
+   ScorerWrapper(Ptr<models::IModel> encdec,
+@@ -107,8 +107,15 @@ public:
+ 
+   virtual void init(Ptr<ExpressionGraph> graph) override {
+     graph->switchParams(getName());
+-    if(!items_.empty())
+-      encdec_->load(graph, items_);
++    if(!items_.empty()) {
++      // Load one by one, so that only a single tensor is duplicated at a time.
++      for(auto& item : items_) {
++        std::vector<io::Item> single;
++        single.push_back(std::move(item));
++        encdec_->load(graph, single);
++      }
++      items_.clear();
++    }
+     else if(ptr_)
+       encdec_->mmap(graph, ptr_);
+     else
+@@ -166,7 +173,7 @@ Ptr<Scorer> scorerByType(const std::string& fname,
+ 
+ 
+ std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options);
+-std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, const std::vector<std::vector<io::Item>> models);
++std::vector<Ptr<Scorer>> createScorers(Ptr<Options> options, std::vector<std::vector<io::Item>> models);
+ 
+ Ptr<Scorer> scorerByType(const std::string& fname,
+                          float weight,

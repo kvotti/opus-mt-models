@@ -1,0 +1,16 @@
+diff --git a/src/translator/translation_model.cpp b/src/translator/translation_model.cpp
+index 6f8dd4d..53b0ffb 100644
+--- a/src/translator/translation_model.cpp
++++ b/src/translator/translation_model.cpp
+@@ -97,6 +97,11 @@ void TranslationModel::loadBackend(size_t idx) {
+     }
+   }
+   graph->forward();
++
++  // The weights are copied into the graph. Other replicas would still need the file, a single one does not.
++  if (backend_.size() == 1) {
++    memory_.models.clear();
++  }
+ }
+ 
+ // Make request process is shared between Async and Blocking workflow of translating.
